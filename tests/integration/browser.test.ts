@@ -82,6 +82,75 @@ test(
           assert.equal(short.frames[0]!.truncated, true);
         },
       );
+      await t.test(
+        'snapshot skips hidden or empty iframes by default and supports selector scoping',
+        async () => {
+          await call('evaluate', {
+            expression: `(() => {
+              const hidden = document.createElement('iframe');
+              hidden.id = 'hidden-frame';
+              hidden.style.display = 'none';
+              hidden.srcdoc = '<script>window.__secretNoise = 1;</script><button>Hidden frame button</button>';
+              const blank = document.createElement('iframe');
+              blank.id = 'blank-frame';
+              const box = document.createElement('section');
+              box.id = 'scoped-box';
+              box.innerHTML = '<p>Scoped text only</p><button id="scoped-btn">Scoped button</button>';
+              document.body.append(hidden, blank, box);
+            })()`,
+          });
+          try {
+            const normal = (await call('snapshot')) as {
+              frames: { frameUrl: string; text: string; elements: { name: string }[] }[];
+            };
+            assert.equal(
+              normal.frames.length,
+              2,
+              'Default snapshot includes main frame and visible iframe only',
+            );
+            assert.equal(
+              JSON.stringify(normal).includes('Hidden frame button'),
+              false,
+              'Hidden iframe elements are skipped by default',
+            );
+            assert.equal(
+              JSON.stringify(normal).includes('__secretNoise'),
+              false,
+              'Hidden iframe script text is not dumped',
+            );
+            const all = (await call('snapshot', { includeHiddenFrames: true })) as {
+              frames: { text: string; elements: { name: string }[] }[];
+            };
+            assert.ok(
+              all.frames.length >= 4,
+              'includeHiddenFrames opts back into hidden and blank subframes',
+            );
+            assert.ok(
+              all.frames.some((frame) => frame.text.includes('Hidden frame button')),
+              'includeHiddenFrames includes hidden iframe content',
+            );
+            const scoped = (await call('snapshot', { selector: '#scoped-box' })) as {
+              frames: { text: string; elements: { ref: string; name: string }[] }[];
+            };
+            assert.equal(scoped.frames.length, 1);
+            assert.match(scoped.frames[0]!.text, /Scoped text only/);
+            assert.equal(scoped.frames[0]!.text.includes('Browser Bridge verification'), false);
+            assert.deepEqual(
+              scoped.frames[0]!.elements.map((el) => el.name),
+              ['Scoped button'],
+            );
+            await assert.rejects(
+              call('snapshot', { selector: '#does-not-exist' }),
+              /Snapshot selector did not match/,
+            );
+          } finally {
+            await call('evaluate', {
+              expression:
+                'document.querySelectorAll("#hidden-frame,#blank-frame,#scoped-box").forEach((el) => el.remove())',
+            });
+          }
+        },
+      );
       await t.test('tabs report page titles and leave untitled pages blank', async () => {
         const blank = (await controller.execute(first, 'open', {})) as { tabId: string };
         try {
@@ -565,8 +634,54 @@ test(
             }
           }
           assert.equal(pending.message, 'Bridge test confirmation');
+          const started = performance.now();
+          await assert.rejects(
+            call('evaluate', { expression: '1 + 1' }),
+            /Blocked by pending confirm dialog: "Bridge test confirmation"/,
+          );
+          assert.ok(
+            performance.now() - started < 500,
+            'Operations fail fast while a native dialog is pending',
+          );
           await call('dialog', { accept: false });
           assert.equal(await evaluation, false);
+
+          const observer = await chromium.connectOverCDP(`http://127.0.0.1:${cdpPort}`, {
+            noDefaults: true,
+          });
+          try {
+            const page = observer
+              .contexts()[0]!
+              .pages()
+              .find((page) => page.url().endsWith('/next'))!;
+            let externalDialog: import('playwright-core').Dialog | undefined;
+            page.on('dialog', (dialog) => {
+              externalDialog = dialog;
+            });
+            const externalEval = call('evaluate', {
+              expression: 'alert("Manual close test"); 123',
+            });
+            const manualDeadline = Date.now() + 2000;
+            while (Date.now() < manualDeadline) {
+              try {
+                await call('dialog');
+                if (externalDialog) break;
+              } catch {
+                // Wait for the dialog event on both connections.
+              }
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            assert.ok(externalDialog, 'Observer saw the native alert');
+            await externalDialog.accept();
+            assert.equal(await externalEval, 123);
+          } finally {
+            await observer.close();
+          }
+          assert.equal(
+            await call('evaluate', { expression: '2 + 2' }),
+            4,
+            'Manual dialog dismissal clears pending dialog state',
+          );
         },
       );
       await t.test('screenshots return actual PNG data and unhide the indicator', async () => {

@@ -58,8 +58,18 @@ export const tools = [
     name: 'browser_snapshot',
     op: 'snapshot',
     description:
-      'Read page text and interactive elements across frames. Use returned ref values in browser_act. References expire on navigation. Snapshot reads claim the tab for this agent.',
-    inputSchema: schema({ ...target, limit: numeric, maxText: numeric }, ['tabId']),
+      'Read page text and interactive elements across visible frames. Use returned ref values in browser_act. References expire on navigation. Optional selector scopes text and elements to a CSS subtree; frameUrl targets one frame; includeHiddenFrames includes hidden, error and empty subframes. Snapshot reads claim the tab for this agent.',
+    inputSchema: schema(
+      {
+        ...target,
+        limit: numeric,
+        maxText: numeric,
+        selector: string,
+        frameUrl: string,
+        includeHiddenFrames: boolean,
+      },
+      ['tabId'],
+    ),
   },
   {
     name: 'browser_act',

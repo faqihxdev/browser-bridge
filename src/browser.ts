@@ -152,7 +152,14 @@ export class BrowserController {
         busy: 0,
       };
       this.tabs.set(tab.id, tab);
-      page.on('close', () => this.tabs.delete(tab.id));
+      await cdp.send('Page.enable').catch(() => undefined);
+      cdp.on('Page.javascriptDialogClosed', () => {
+        tab.dialog = undefined;
+      });
+      page.on('close', () => {
+        tab.dialog = undefined;
+        this.tabs.delete(tab.id);
+      });
       page.on('console', (entry) => {
         tab.console.push({ level: entry.type(), text: entry.text().slice(0, 6000) });
         if (tab.console.length > 100) tab.console.shift();
@@ -166,6 +173,7 @@ export class BrowserController {
       });
       page.on('framenavigated', (frame) => {
         if (frame === page.mainFrame()) {
+          tab.dialog = undefined;
           tab.refs.clear();
           if (tab.owner) void this.decorate(tab).catch(() => undefined);
         }
@@ -309,11 +317,40 @@ export class BrowserController {
         tab.cdp
           .send('Emulation.setFocusEmulationEnabled', { enabled: true })
           .catch(() => undefined),
-        this.decorate(tab).catch(() => undefined),
+        ...(tab.dialog ? [] : [this.decorate(tab).catch(() => undefined)]),
       ]);
       this.ensure(session, tab);
     }
     return tab.generation;
+  }
+  private pendingDialogError(tab: Tab): Error | undefined {
+    if (!tab.dialog) return undefined;
+    const preview = tab.dialog.message().replace(/\s+/g, ' ').trim().slice(0, 200);
+    return new Error(
+      `Blocked by pending ${tab.dialog.type()} dialog: ${JSON.stringify(preview)}. Handle it with browser_page({ op: "dialog", accept: true|false }).`,
+    );
+  }
+  private async frameVisible(frame: Frame): Promise<boolean> {
+    if (frame.url().startsWith('chrome-error://')) return false;
+    const element = await deadline(frame.frameElement(), 1000, 'Frame element').catch(() => null);
+    if (!element) return true;
+    try {
+      return await deadline(
+        element.evaluate((node) => {
+          if (!(node instanceof Element)) return true;
+          const style = getComputedStyle(node);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')
+            return false;
+          if (node.closest('[aria-hidden="true"],[inert]')) return false;
+          const rect = node.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }),
+        1000,
+        'Frame visibility',
+      ).catch(() => true);
+    } finally {
+      void element.dispose().catch(() => undefined);
+    }
   }
   async releaseSession(id: string): Promise<void> {
     await Promise.all(
@@ -570,7 +607,16 @@ export class BrowserController {
       tab.dialog = undefined;
       if (args.accept === false) await dialog.dismiss();
       else await dialog.accept(String(args.text ?? ''));
+      if (tab.owner && !tab.dialog) void this.decorate(tab).catch(() => undefined);
       return { handled: dialog.type() };
+    }
+    const dialogSafe = op === 'console' || op === 'network' || op === 'cookies';
+    if (!dialogSafe && tab.dialog) {
+      if (tab.owner && tab.owner.id !== session.id)
+        throw new Error(
+          `Tab is controlled by ${tab.owner.label}. Release it from that agent or the extension first.`,
+        );
+      throw this.pendingDialogError(tab)!;
     }
     const admitted = tab.generation;
     return tab.queue.run(async () => {
@@ -579,329 +625,373 @@ export class BrowserController {
         !(tab.owner?.id === session.id && tab.generation === admitted + 1)
       )
         throw new Error('Tab was released while this operation was queued.');
+      if (!dialogSafe && tab.dialog) throw this.pendingDialogError(tab)!;
       const generation = await this.claim(session, tab);
       this.ensure(session, tab, generation);
       const page = tab.page;
-      if (op === 'claim') return { tabId: tab.id, agent: session.label };
-      if (op === 'navigate') {
-        await page.goto(text(args.url, 'url'), { waitUntil: 'domcontentloaded' });
-        tab.refs.clear();
-        this.ensure(session, tab, generation);
-        await this.decorate(tab).catch(() => undefined);
-        return { url: page.url() };
+      try {
+        return await this.runTabOp(session, tab, generation, op, args);
+      } catch (error) {
+        const blocked = !dialogSafe ? this.pendingDialogError(tab) : undefined;
+        if (blocked && !message(error).includes('Blocked by pending'))
+          throw new Error(`${message(error)} (${blocked.message})`);
+        throw error;
       }
-      if (op === 'back') {
-        await page.goBack({ waitUntil: 'domcontentloaded' });
-        return { url: page.url() };
-      }
-      if (op === 'reload') {
-        await page.reload({ waitUntil: 'domcontentloaded' });
-        return { url: page.url() };
-      }
-      if (op === 'close') {
-        await page.close();
-        return { closed: tab.id };
-      }
-      if (op === 'focus') {
-        await page.bringToFront();
-        return { focused: tab.id };
-      }
-      if (op === 'snapshot') {
-        tab.refs.clear();
-        const limit = Math.min(1000, Math.max(1, number(args.limit, 200)));
-        const maxText = Math.min(100000, Math.max(0, number(args.maxText, 12000)));
-        // Read frames concurrently. The init script has usually installed the current helper, so the
-        // full source goes only to frames without it. A JSON string crosses the protocol several
-        // times faster than a serialized object.
-        const read = `JSON.stringify(globalThis.__browserBridge.snapshot(${limit}, ${maxText}))`;
-        const quick = `globalThis.__browserBridge?.version === ${await helperVersion} ? ${read} : null`;
-        const full = `${await helper}\n;${read}`;
-        const frames = await Promise.all(
-          page.frames().map(async (frame) => {
-            try {
-              const evaluate = (source: string) =>
-                deadline(frame.evaluate(source), this.config.navigationTimeoutMs, 'Frame snapshot');
-              const json = ((await evaluate(quick)) ?? (await evaluate(full))) as string;
-              const snapshot = JSON.parse(json) as { elements: { ref: string }[] };
-              for (const element of snapshot.elements) tab.refs.set(element.ref, frame);
-              return { frameUrl: frame.url(), ...snapshot };
-            } catch (error) {
-              return { frameUrl: frame.url(), error: message(error) };
-            }
-          }),
-        );
-        if (frames.length && frames.every((frame) => 'error' in frame))
-          throw new Error(`Cannot snapshot this page: ${(frames[0] as Data).error}`);
-        return { tabId: tab.id, frames };
-      }
-      if (op === 'evaluate')
-        return deadline(
-          page.evaluate(text(args.expression, 'expression')),
-          this.config.navigationTimeoutMs,
-          'Page evaluation',
-        );
-      if (op === 'cdp') {
-        const result = await deadline(
-          tab.cdp.send(text(args.method, 'method') as never, (args.params ?? {}) as never),
-          30_000,
-          'CDP command',
-        );
-        if (args.method === 'Input.insertText' || args.method === 'Input.dispatchKeyEvent')
-          await this.pause(page);
-        return result;
-      }
-      if (op === 'console') return tab.console;
-      if (op === 'network') {
-        if (args.index === undefined)
-          return tab.network.map(({ index, request }) => ({
-            index,
-            method: request.method(),
-            url: request.url(),
-            type: request.resourceType(),
-          }));
-        const request = tab.network.find((entry) => entry.index === args.index)?.request;
-        if (!request) throw new Error('Network entry expired. List recent requests again.');
-        const response = await request.response();
-        const body = response
-          ? await response.body().catch(() => Buffer.alloc(0))
-          : Buffer.alloc(0);
-        return {
-          url: request.url(),
+    });
+  }
+  private async runTabOp(
+    session: Session,
+    tab: Tab,
+    generation: number,
+    op: string,
+    args: Data,
+  ): Promise<unknown> {
+    const page = tab.page;
+    if (op === 'claim') return { tabId: tab.id, agent: session.label };
+    if (op === 'navigate') {
+      await page.goto(text(args.url, 'url'), { waitUntil: 'domcontentloaded' });
+      tab.refs.clear();
+      this.ensure(session, tab, generation);
+      await this.decorate(tab).catch(() => undefined);
+      return { url: page.url() };
+    }
+    if (op === 'back') {
+      await page.goBack({ waitUntil: 'domcontentloaded' });
+      return { url: page.url() };
+    }
+    if (op === 'reload') {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      return { url: page.url() };
+    }
+    if (op === 'close') {
+      await page.close();
+      return { closed: tab.id };
+    }
+    if (op === 'focus') {
+      await page.bringToFront();
+      return { focused: tab.id };
+    }
+    if (op === 'snapshot') {
+      const limit = Math.min(1000, Math.max(1, number(args.limit, 200)));
+      const maxText = Math.min(100000, Math.max(0, number(args.maxText, 12000)));
+      const selector = args.selector !== undefined ? text(args.selector, 'selector') : null;
+      const frameUrl = args.frameUrl !== undefined ? text(args.frameUrl, 'frameUrl') : undefined;
+      const includeHidden = args.includeHiddenFrames === true;
+      // Read frames concurrently. The init script has usually installed the current helper, so the
+      // full source goes only to frames without it. A JSON string crosses the protocol several
+      // times faster than a serialized object.
+      const read = `JSON.stringify(globalThis.__browserBridge.snapshot(${limit}, ${maxText}, ${JSON.stringify(selector)}))`;
+      const quick = `globalThis.__browserBridge?.version === ${await helperVersion} ? ${read} : null`;
+      const full = `${await helper}\n;${read}`;
+      const candidates = page.frames().filter((frame) => !frameUrl || frame.url() === frameUrl);
+      if (frameUrl && !candidates.length) throw new Error('Frame not found.');
+      const nextRefs: [string, Frame][] = [];
+      const rawFrames = await Promise.all(
+        candidates.map(async (frame) => {
+          const isSubframe = frame !== page.mainFrame();
+          if (isSubframe && !includeHidden && !frameUrl && !(await this.frameVisible(frame)))
+            return null;
+          try {
+            const evaluate = (source: string) =>
+              deadline(frame.evaluate(source), this.config.navigationTimeoutMs, 'Frame snapshot');
+            const json = ((await evaluate(quick)) ?? (await evaluate(full))) as string;
+            const snapshot = JSON.parse(json) as {
+              text: string;
+              elements: { ref: string }[];
+            } | null;
+            if (!snapshot) return null;
+            if (
+              isSubframe &&
+              !includeHidden &&
+              !frameUrl &&
+              frame.url() === 'about:blank' &&
+              !snapshot.text.trim() &&
+              snapshot.elements.length === 0
+            )
+              return null;
+            for (const element of snapshot.elements) nextRefs.push([element.ref, frame]);
+            return { frameUrl: frame.url(), ...snapshot };
+          } catch (error) {
+            return { frameUrl: frame.url(), error: message(error) };
+          }
+        }),
+      );
+      const frames = rawFrames.filter(
+        (frame): frame is NonNullable<typeof frame> => frame !== null,
+      );
+      if (selector && frames.length === 0)
+        throw new Error(`Snapshot selector did not match any element: ${selector}`);
+      if (frames.length && frames.every((frame) => 'error' in frame))
+        throw new Error(`Cannot snapshot this page: ${(frames[0] as Data).error}`);
+      if (!selector && !frameUrl) tab.refs.clear();
+      for (const [ref, frame] of nextRefs) tab.refs.set(ref, frame);
+      return { tabId: tab.id, frames };
+    }
+    if (op === 'evaluate')
+      return deadline(
+        page.evaluate(text(args.expression, 'expression')),
+        this.config.navigationTimeoutMs,
+        'Page evaluation',
+      );
+    if (op === 'cdp') {
+      const result = await deadline(
+        tab.cdp.send(text(args.method, 'method') as never, (args.params ?? {}) as never),
+        30_000,
+        'CDP command',
+      );
+      if (args.method === 'Input.insertText' || args.method === 'Input.dispatchKeyEvent')
+        await this.pause(page);
+      return result;
+    }
+    if (op === 'console') return tab.console;
+    if (op === 'network') {
+      if (args.index === undefined)
+        return tab.network.map(({ index, request }) => ({
+          index,
           method: request.method(),
-          requestHeaders: await request.allHeaders(),
-          requestBody: request.postData(),
-          status: response?.status(),
-          responseHeaders: response ? await response.allHeaders() : {},
-          responseBody: body.subarray(0, 1_000_000).toString('utf8'),
-          truncated: body.length > 1_000_000,
-        };
-      }
-      if (op === 'cookies') {
-        if (args.action === 'set') {
-          if (!Array.isArray(args.cookies)) throw new Error('cookies must be an array.');
-          await this.context!.addCookies(args.cookies);
-          return true;
-        }
-        if (args.action === 'clear') {
-          await this.context!.clearCookies({ domain: new URL(page.url()).hostname });
-          return true;
-        }
-        return this.context!.cookies(page.url());
-      }
-      if (op === 'screenshot' || op === 'pdf') {
-        if (!args.includeCursor)
-          await page.evaluate('globalThis.__browserBridge?.hide(true)').catch(() => undefined);
-        try {
-          const buffer =
-            op === 'pdf'
-              ? await page.pdf({ printBackground: true })
-              : await page.screenshot({
-                  fullPage: args.fullPage === true,
-                  type: 'png',
-                  timeout: 10_000,
-                });
-          if (args.path) {
-            const path = resolve(text(args.path, 'path'));
-            await writeFile(path, buffer);
-            return { path, bytes: buffer.length };
-          }
-          if (op === 'pdf') {
-            const path = join(home, 'output', `page-${Date.now()}.pdf`);
-            await mkdir(join(home, 'output'), { recursive: true });
-            await writeFile(path, buffer);
-            return { path, bytes: buffer.length };
-          }
-          return { mimeType: 'image/png', data: buffer.toString('base64') };
-        } finally {
-          await page.evaluate('globalThis.__browserBridge?.hide(false)').catch(() => undefined);
-        }
-      }
-      if (op === 'key') {
-        await page.keyboard.press(text(args.key, 'key'));
-        await this.pause(page);
+          url: request.url(),
+          type: request.resourceType(),
+        }));
+      const request = tab.network.find((entry) => entry.index === args.index)?.request;
+      if (!request) throw new Error('Network entry expired. List recent requests again.');
+      const response = await request.response();
+      const body = response ? await response.body().catch(() => Buffer.alloc(0)) : Buffer.alloc(0);
+      return {
+        url: request.url(),
+        method: request.method(),
+        requestHeaders: await request.allHeaders(),
+        requestBody: request.postData(),
+        status: response?.status(),
+        responseHeaders: response ? await response.allHeaders() : {},
+        responseBody: body.subarray(0, 1_000_000).toString('utf8'),
+        truncated: body.length > 1_000_000,
+      };
+    }
+    if (op === 'cookies') {
+      if (args.action === 'set') {
+        if (!Array.isArray(args.cookies)) throw new Error('cookies must be an array.');
+        await this.context!.addCookies(args.cookies);
         return true;
       }
-      if (op === 'scroll') {
-        await page.mouse.wheel(number(args.deltaX, 0), number(args.deltaY, 600));
-        await this.pause(page);
+      if (args.action === 'clear') {
+        await this.context!.clearCookies({ domain: new URL(page.url()).hostname });
         return true;
       }
-      if (op === 'wait') {
-        if (args.selector)
-          await page.locator(text(args.selector, 'selector')).waitFor({
-            state: args.state as 'visible' | undefined,
-            timeout: number(args.timeout, this.config.navigationTimeoutMs),
-          });
-        else if (args.url)
-          await page.waitForURL(text(args.url, 'url'), {
-            timeout: number(args.timeout, this.config.navigationTimeoutMs),
-          });
-        else throw new Error('Provide a selector or URL to wait for.');
-        return true;
+      return this.context!.cookies(page.url());
+    }
+    if (op === 'screenshot' || op === 'pdf') {
+      if (!args.includeCursor)
+        await page.evaluate('globalThis.__browserBridge?.hide(true)').catch(() => undefined);
+      try {
+        const buffer =
+          op === 'pdf'
+            ? await page.pdf({ printBackground: true })
+            : await page.screenshot({
+                fullPage: args.fullPage === true,
+                type: 'png',
+                timeout: 10_000,
+              });
+        if (args.path) {
+          const path = resolve(text(args.path, 'path'));
+          await writeFile(path, buffer);
+          return { path, bytes: buffer.length };
+        }
+        if (op === 'pdf') {
+          const path = join(home, 'output', `page-${Date.now()}.pdf`);
+          await mkdir(join(home, 'output'), { recursive: true });
+          await writeFile(path, buffer);
+          return { path, bytes: buffer.length };
+        }
+        return { mimeType: 'image/png', data: buffer.toString('base64') };
+      } finally {
+        await page.evaluate('globalThis.__browserBridge?.hide(false)').catch(() => undefined);
       }
-      if (op !== 'act') throw new Error(`Unknown operation: ${op}`);
-      const action = text(args.action, 'action');
-      if (args.x !== undefined || args.y !== undefined) {
-        const x = Number(args.x),
-          y = Number(args.y);
-        if (!Number.isFinite(x) || !Number.isFinite(y))
-          throw new Error('x and y must be finite coordinates.');
-        const watched = await this.move(tab, x, y, action === 'click');
+    }
+    if (op === 'key') {
+      await page.keyboard.press(text(args.key, 'key'));
+      await this.pause(page);
+      return true;
+    }
+    if (op === 'scroll') {
+      await page.mouse.wheel(number(args.deltaX, 0), number(args.deltaY, 600));
+      await this.pause(page);
+      return true;
+    }
+    if (op === 'wait') {
+      if (args.selector)
+        await page.locator(text(args.selector, 'selector')).waitFor({
+          state: args.state as 'visible' | undefined,
+          timeout: number(args.timeout, this.config.navigationTimeoutMs),
+        });
+      else if (args.url)
+        await page.waitForURL(text(args.url, 'url'), {
+          timeout: number(args.timeout, this.config.navigationTimeoutMs),
+        });
+      else throw new Error('Provide a selector or URL to wait for.');
+      return true;
+    }
+    if (op !== 'act') throw new Error(`Unknown operation: ${op}`);
+    const action = text(args.action, 'action');
+    if (args.x !== undefined || args.y !== undefined) {
+      const x = Number(args.x),
+        y = Number(args.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y))
+        throw new Error('x and y must be finite coordinates.');
+      const watched = await this.move(tab, x, y, action === 'click');
+      this.ensure(session, tab, generation);
+      if (action === 'click')
+        await page.mouse.click(x, y, {
+          button: args.button as 'left' | 'right' | 'middle' | undefined,
+          clickCount: number(args.clickCount, 1),
+        });
+      else if (action === 'move') await page.mouse.move(x, y, { steps: number(args.steps, 1) });
+      else if (action === 'down') {
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+      } else if (action === 'up') {
+        await page.mouse.move(x, y);
+        await page.mouse.up();
+      } else throw new Error('Coordinate actions: click, move, down, up.');
+      if (watched) await this.pause(page);
+      return true;
+    }
+    // Top-document clicks, hovers and text fills on an unobstructed target finish in two round
+    // trips. Everything else takes the Playwright path below.
+    const fill = action === 'fill' ? String(args.text ?? '') : undefined;
+    const ref = typeof args.ref === 'string' ? args.ref : undefined;
+    if (
+      ['click', 'hover', 'fill'].includes(action) &&
+      fill !== '' &&
+      !args.frameUrl &&
+      args.stable !== true &&
+      (ref ? tab.refs.get(ref) === page.mainFrame() : typeof args.selector === 'string')
+    ) {
+      const target = await page
+        .evaluate(
+          ({ selector, ref, action }) =>
+            (
+              globalThis as unknown as {
+                __browserBridge?: {
+                  target?(
+                    selector: string | undefined,
+                    ref: string | undefined,
+                    action: string,
+                  ): Promise<
+                    | { x: number; y: number; watched: boolean; stale?: never; disabled?: never }
+                    | { stale?: boolean; disabled?: boolean; x?: never }
+                    | null
+                  >;
+                };
+              }
+            ).__browserBridge?.target?.(selector, ref, action) ?? null,
+          { selector: ref ? undefined : (args.selector as string), ref, action },
+        )
+        .catch(() => null);
+      if (target?.stale) throw new Error('Stale reference. Take a new snapshot.');
+      if (target?.disabled) throw new Error('Target element is disabled.');
+      if (target?.x !== undefined) {
+        tab.pointer = { x: target.x, y: target.y };
         this.ensure(session, tab, generation);
         if (action === 'click')
-          await page.mouse.click(x, y, {
+          await page.mouse.click(target.x, target.y, {
             button: args.button as 'left' | 'right' | 'middle' | undefined,
             clickCount: number(args.clickCount, 1),
           });
-        else if (action === 'move') await page.mouse.move(x, y, { steps: number(args.steps, 1) });
-        else if (action === 'down') {
-          await page.mouse.move(x, y);
-          await page.mouse.down();
-        } else if (action === 'up') {
-          await page.mouse.move(x, y);
-          await page.mouse.up();
-        } else throw new Error('Coordinate actions: click, move, down, up.');
-        if (watched) await this.pause(page);
-        return true;
+        else if (action === 'hover') await page.mouse.move(target.x, target.y);
+        else await tab.cdp.send('Input.insertText', { text: fill! });
+        if (target.watched) await this.pause(page);
+        return { action, url: page.url() };
       }
-      // Top-document clicks, hovers and text fills on an unobstructed target finish in two round
-      // trips. Everything else takes the Playwright path below.
-      const fill = action === 'fill' ? String(args.text ?? '') : undefined;
-      const ref = typeof args.ref === 'string' ? args.ref : undefined;
-      if (
-        ['click', 'hover', 'fill'].includes(action) &&
-        fill !== '' &&
-        !args.frameUrl &&
-        args.stable !== true &&
-        (ref ? tab.refs.get(ref) === page.mainFrame() : typeof args.selector === 'string')
-      ) {
-        const target = await page
-          .evaluate(
-            ({ selector, ref, action }) =>
-              (
-                globalThis as unknown as {
-                  __browserBridge?: {
-                    target?(
-                      selector: string | undefined,
-                      ref: string | undefined,
-                      action: string,
-                    ): Promise<
-                      | { x: number; y: number; watched: boolean; stale?: never; disabled?: never }
-                      | { stale?: boolean; disabled?: boolean; x?: never }
-                      | null
-                    >;
-                  };
-                }
-              ).__browserBridge?.target?.(selector, ref, action) ?? null,
-            { selector: ref ? undefined : (args.selector as string), ref, action },
-          )
-          .catch(() => null);
-        if (target?.stale) throw new Error('Stale reference. Take a new snapshot.');
-        if (target?.disabled) throw new Error('Target element is disabled.');
-        if (target?.x !== undefined) {
-          tab.pointer = { x: target.x, y: target.y };
-          this.ensure(session, tab, generation);
-          if (action === 'click')
-            await page.mouse.click(target.x, target.y, {
+    }
+    const element = await this.element(tab, args);
+    try {
+      // Unobstructed main-frame targets take direct pointer input at the hit-tested point.
+      let immediate: { x: number; y: number } | undefined;
+      let watched = true;
+      if (['click', 'hover', 'fill', 'type', 'check', 'select'].includes(action)) {
+        const target = await element.evaluate((element) => {
+          let rect = element.getBoundingClientRect();
+          if (
+            rect.top < 0 ||
+            rect.left < 0 ||
+            rect.bottom > innerHeight ||
+            rect.right > innerWidth
+          ) {
+            element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            rect = element.getBoundingClientRect();
+          }
+          const root = element.getRootNode() as Document | ShadowRoot;
+          const x = rect.x + rect.width / 2,
+            y = rect.y + rect.height / 2;
+          const hit = root.elementFromPoint(x, y);
+          let outer = element;
+          while (outer.getRootNode() instanceof ShadowRoot)
+            outer = (outer.getRootNode() as ShadowRoot).host as typeof element;
+          const documentHit = document.elementFromPoint(x, y);
+          return {
+            hit:
+              (hit === element || (!!hit && element.contains(hit))) &&
+              (documentHit === outer || (!!documentHit && outer.contains(documentHit))),
+            disabled: element.matches(':disabled,[aria-disabled="true"]'),
+            top: window === window.top,
+            x,
+            y,
+          };
+        });
+        if (target.disabled && action !== 'hover') throw new Error('Target element is disabled.');
+        if (target.hit && target.top && args.stable !== true) immediate = target;
+        // Frame content needs page coordinates for the cursor.
+        const box = target.top ? undefined : await element.boundingBox();
+        const point = target.top
+          ? target
+          : box && { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        if (point) watched = await this.move(tab, point.x, point.y, action === 'click');
+      }
+      this.ensure(session, tab, generation);
+      switch (action) {
+        case 'click':
+          if (immediate)
+            await page.mouse.click(immediate.x, immediate.y, {
               button: args.button as 'left' | 'right' | 'middle' | undefined,
               clickCount: number(args.clickCount, 1),
             });
-          else if (action === 'hover') await page.mouse.move(target.x, target.y);
-          else await tab.cdp.send('Input.insertText', { text: fill! });
-          if (target.watched) await this.pause(page);
-          return { action, url: page.url() };
-        }
+          else
+            await element.click({
+              button: args.button as 'left' | 'right' | 'middle' | undefined,
+              clickCount: number(args.clickCount, 1),
+            });
+          break;
+        case 'hover':
+          if (immediate) await page.mouse.move(immediate.x, immediate.y);
+          else await element.hover();
+          break;
+        case 'fill':
+          await element.fill(String(args.text ?? ''));
+          break;
+        case 'type':
+          await element.type(String(args.text ?? ''));
+          break;
+        case 'press':
+          await element.press(text(args.key, 'key'));
+          break;
+        case 'check':
+          await element.setChecked(args.checked !== false, { force: !!immediate });
+          break;
+        case 'select':
+          await element.selectOption(args.values as string | string[]);
+          break;
+        case 'upload':
+          if (!Array.isArray(args.paths)) throw new Error('paths must be an array.');
+          await element.setInputFiles(args.paths);
+          break;
+        default:
+          throw new Error(`Unknown action: ${action}`);
       }
-      const element = await this.element(tab, args);
-      try {
-        // Unobstructed main-frame targets take direct pointer input at the hit-tested point.
-        let immediate: { x: number; y: number } | undefined;
-        let watched = true;
-        if (['click', 'hover', 'fill', 'type', 'check', 'select'].includes(action)) {
-          const target = await element.evaluate((element) => {
-            let rect = element.getBoundingClientRect();
-            if (
-              rect.top < 0 ||
-              rect.left < 0 ||
-              rect.bottom > innerHeight ||
-              rect.right > innerWidth
-            ) {
-              element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-              rect = element.getBoundingClientRect();
-            }
-            const root = element.getRootNode() as Document | ShadowRoot;
-            const x = rect.x + rect.width / 2,
-              y = rect.y + rect.height / 2;
-            const hit = root.elementFromPoint(x, y);
-            let outer = element;
-            while (outer.getRootNode() instanceof ShadowRoot)
-              outer = (outer.getRootNode() as ShadowRoot).host as typeof element;
-            const documentHit = document.elementFromPoint(x, y);
-            return {
-              hit:
-                (hit === element || (!!hit && element.contains(hit))) &&
-                (documentHit === outer || (!!documentHit && outer.contains(documentHit))),
-              disabled: element.matches(':disabled,[aria-disabled="true"]'),
-              top: window === window.top,
-              x,
-              y,
-            };
-          });
-          if (target.disabled && action !== 'hover') throw new Error('Target element is disabled.');
-          if (target.hit && target.top && args.stable !== true) immediate = target;
-          // Frame content needs page coordinates for the cursor.
-          const box = target.top ? undefined : await element.boundingBox();
-          const point = target.top
-            ? target
-            : box && { x: box.x + box.width / 2, y: box.y + box.height / 2 };
-          if (point) watched = await this.move(tab, point.x, point.y, action === 'click');
-        }
-        this.ensure(session, tab, generation);
-        switch (action) {
-          case 'click':
-            if (immediate)
-              await page.mouse.click(immediate.x, immediate.y, {
-                button: args.button as 'left' | 'right' | 'middle' | undefined,
-                clickCount: number(args.clickCount, 1),
-              });
-            else
-              await element.click({
-                button: args.button as 'left' | 'right' | 'middle' | undefined,
-                clickCount: number(args.clickCount, 1),
-              });
-            break;
-          case 'hover':
-            if (immediate) await page.mouse.move(immediate.x, immediate.y);
-            else await element.hover();
-            break;
-          case 'fill':
-            await element.fill(String(args.text ?? ''));
-            break;
-          case 'type':
-            await element.type(String(args.text ?? ''));
-            break;
-          case 'press':
-            await element.press(text(args.key, 'key'));
-            break;
-          case 'check':
-            await element.setChecked(args.checked !== false, { force: !!immediate });
-            break;
-          case 'select':
-            await element.selectOption(args.values as string | string[]);
-            break;
-          case 'upload':
-            if (!Array.isArray(args.paths)) throw new Error('paths must be an array.');
-            await element.setInputFiles(args.paths);
-            break;
-          default:
-            throw new Error(`Unknown action: ${action}`);
-        }
-        if (watched) await this.pause(page);
-        return { action, url: page.url() };
-      } finally {
-        void element.dispose().catch(() => undefined);
-      }
-    });
+      if (watched) await this.pause(page);
+      return { action, url: page.url() };
+    } finally {
+      void element.dispose().catch(() => undefined);
+    }
   }
   async dispose(): Promise<void> {
     await Promise.all(

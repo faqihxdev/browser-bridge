@@ -1,5 +1,5 @@
 (() => {
-  if (globalThis.__browserBridge?.version === 19) return;
+  if (globalThis.__browserBridge?.version === 20) return;
   const previous = globalThis.__browserBridge;
   const previousOwner = previous?.owner;
   const previousKey = previous?.ownerKey;
@@ -12,7 +12,7 @@
       .map((byte) => byte.toString(16).padStart(2, '0'))
       .join('');
   const state = {
-    version: 19,
+    version: 20,
     documentId,
     refs: new Map(),
     sequence: 0,
@@ -530,67 +530,76 @@
     }
     return { x, y, watched };
   };
-  state.snapshot = (limit = 200, maxText = 12000) => {
+  state.snapshot = (limit = 200, maxText = 12000, selector = null) => {
+    const scope = selector ? document.querySelector(selector) : document;
+    if (selector && !scope) return null;
+    const interactive =
+      'a[href],button,input,textarea,select,[role],[contenteditable="true"],[tabindex]';
     const items = [];
     let truncated = false;
-    const visit = (root) => {
-      for (const element of root.querySelectorAll(
-        'a[href],button,input,textarea,select,[role],[contenteditable="true"],[tabindex]',
-      )) {
-        if (element === host || element.closest('[aria-hidden="true"],[inert]')) continue;
-        const rect = element.getBoundingClientRect();
-        if (!rect.width || !rect.height || getComputedStyle(element).visibility === 'hidden')
-          continue;
-        if (items.length >= limit) {
-          truncated = true;
-          break;
-        }
-        let ref = ids.get(element);
-        if (!ref) {
-          ref = `${state.documentId}:${++state.sequence}`;
-          ids.set(element, ref);
-          state.refs.set(ref, new WeakRef(element));
-        }
-        const labels = (element.getAttribute('aria-labelledby') || '')
-          .split(/\s+/)
-          .map((id) => document.getElementById(id)?.textContent || '')
-          .join(' ');
-        const name =
-          element.getAttribute('aria-label') ||
-          labels.trim() ||
-          (element.labels && [...element.labels].map((label) => label.textContent).join(' ')) ||
-          element.innerText ||
-          element.getAttribute('placeholder') ||
-          element.getAttribute('title') ||
-          '';
-        items.push({
-          ref,
-          tag: element.tagName.toLowerCase(),
-          role:
-            element.getAttribute('role') ||
-            element.getAttribute('type') ||
-            element.tagName.toLowerCase(),
-          name: name.trim().slice(0, 220),
-          ...(element.matches('input,textarea,select')
-            ? {
-                value:
-                  element.type === 'password' ? '[password]' : String(element.value).slice(0, 200),
-              }
-            : {}),
-          ...(element.disabled ? { disabled: true } : {}),
-        });
+    const record = (element) => {
+      if (element === host || element.closest('[aria-hidden="true"],[inert]')) return;
+      const rect = element.getBoundingClientRect();
+      if (!rect.width || !rect.height || getComputedStyle(element).visibility === 'hidden') return;
+      if (items.length >= limit) {
+        truncated = true;
+        return;
       }
+      let ref = ids.get(element);
+      if (!ref) {
+        ref = `${state.documentId}:${++state.sequence}`;
+        ids.set(element, ref);
+        state.refs.set(ref, new WeakRef(element));
+      }
+      const labels = (element.getAttribute('aria-labelledby') || '')
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent || '')
+        .join(' ');
+      const name =
+        element.getAttribute('aria-label') ||
+        labels.trim() ||
+        (element.labels && [...element.labels].map((label) => label.textContent).join(' ')) ||
+        element.innerText ||
+        element.getAttribute('placeholder') ||
+        element.getAttribute('title') ||
+        '';
+      items.push({
+        ref,
+        tag: element.tagName.toLowerCase(),
+        role:
+          element.getAttribute('role') ||
+          element.getAttribute('type') ||
+          element.tagName.toLowerCase(),
+        name: name.trim().slice(0, 220),
+        ...(element.matches('input,textarea,select')
+          ? {
+              value:
+                element.type === 'password' ? '[password]' : String(element.value).slice(0, 200),
+            }
+          : {}),
+        ...(element.disabled ? { disabled: true } : {}),
+      });
+    };
+    const visit = (root) => {
+      if (root instanceof Element && root.matches(interactive)) record(root);
+      for (const element of root.querySelectorAll(interactive)) {
+        record(element);
+        if (truncated) break;
+      }
+      if (truncated) return;
+      if (root instanceof Element && root.shadowRoot) visit(root.shadowRoot);
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       while (!truncated && walker.nextNode())
         if (walker.currentNode.shadowRoot) visit(walker.currentNode.shadowRoot);
     };
-    visit(document);
+    visit(scope);
     for (const [ref, value] of state.refs) if (!value.deref()?.isConnected) state.refs.delete(ref);
+    const textRoot = scope === document ? document.body : scope;
     return {
       documentId: state.documentId,
       title: document.title,
       url: location.href,
-      text: (document.body?.innerText || '').slice(0, maxText),
+      text: (textRoot?.innerText || '').slice(0, maxText),
       elements: items,
       truncated,
     };
