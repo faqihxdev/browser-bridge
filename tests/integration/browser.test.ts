@@ -173,6 +173,85 @@ test(
           await call('evaluate', { expression: 'document.querySelector("#modal").remove()' });
         }
       });
+      await t.test(
+        'the cursor stays above normal popovers and yields to self-repromoting ones',
+        async () => {
+          await call('act', { action: 'move', x: 200, y: 200 });
+          await call('evaluate', {
+            expression: `(() => {
+              const pop = document.createElement('div');
+              pop.id = 'normal-popover';
+              pop.popover = 'manual';
+              pop.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0';
+              document.body.append(pop);
+              pop.showPopover();
+            })()`,
+          });
+          try {
+            const { backendNodeId } = (await call('cdp', {
+              method: 'DOM.getNodeForLocation',
+              params: {
+                x: 206,
+                y: 206,
+                includeUserAgentShadowDOM: true,
+                ignorePointerEventsNone: true,
+              },
+            })) as { backendNodeId: number };
+            const { node } = (await call('cdp', {
+              method: 'DOM.describeNode',
+              params: { backendNodeId },
+            })) as { node: { localName: string } };
+            assert.ok(
+              ['svg', 'path'].includes(node.localName),
+              'The cursor arrow stays above a regular popover',
+            );
+          } finally {
+            await call('evaluate', {
+              expression: 'document.querySelector("#normal-popover").remove()',
+            });
+          }
+
+          await call('evaluate', {
+            expression: `(() => {
+              const guard = document.createElement('div');
+              guard.id = 'fighting-popover';
+              guard.popover = 'manual';
+              document.body.append(guard);
+              globalThis.__fightRefreshes = 0;
+              const cursorHost = [...document.querySelectorAll('[popover]')].find((el) => el !== guard);
+              cursorHost.addEventListener('toggle', (event) => {
+                if (event.newState === 'open' && guard.isConnected) {
+                  setTimeout(() => {
+                    if (!guard.isConnected) return;
+                    globalThis.__fightRefreshes++;
+                    guard.hidePopover();
+                    guard.showPopover();
+                  }, 30);
+                }
+              });
+              guard.showPopover();
+            })()`,
+          });
+          try {
+            for (let step = 0; step < 8; step++) {
+              await call('act', { action: 'move', x: 180 + step * 5, y: 180 + step * 5 });
+            }
+            const refreshes = (await call('evaluate', {
+              expression:
+                'new Promise((resolve) => setTimeout(() => resolve(globalThis.__fightRefreshes), 250))',
+            })) as number;
+            assert.ok(
+              refreshes <= 2,
+              `Expected cursor to yield without top-layer ping-pong, got ${refreshes} refreshes`,
+            );
+          } finally {
+            await call('evaluate', {
+              expression:
+                'document.querySelector("#fighting-popover")?.remove(); delete globalThis.__fightRefreshes',
+            });
+          }
+        },
+      );
       await t.test('real input and batches change application state', async () => {
         const results = (await call('batch', {
           actions: [

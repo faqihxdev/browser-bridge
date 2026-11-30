@@ -1,5 +1,5 @@
 (() => {
-  if (globalThis.__browserBridge?.version === 18) return;
+  if (globalThis.__browserBridge?.version === 19) return;
   const previous = globalThis.__browserBridge;
   const previousOwner = previous?.owner;
   const previousKey = previous?.ownerKey;
@@ -12,7 +12,7 @@
       .map((byte) => byte.toString(16).padStart(2, '0'))
       .join('');
   const state = {
-    version: 18,
+    version: 19,
     documentId,
     refs: new Map(),
     sequence: 0,
@@ -22,8 +22,12 @@
   };
   const ids = new WeakMap();
   const waits = new Set();
+  const yielded = new WeakSet();
+  const raisedOver = new WeakMap();
+  const liftTimes = [];
   const actionPauseMs = 150;
   let host, cursor, arrow, icon, observer, layers, travel, idle, idleTimer;
+  let yieldUntil = 0;
   const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
   const matrix = (element) => {
     const value = getComputedStyle(element).transform;
@@ -226,29 +230,63 @@
     host.popover = 'manual';
     document.documentElement.append(host);
     layers?.disconnect();
-    layers = new MutationObserver(raise);
+    layers = new MutationObserver(modal);
     layers.observe(document.documentElement, {
       subtree: true,
       attributes: true,
       attributeFilter: ['open'],
     });
     addEventListener('toggle', lift, true);
-    addEventListener('fullscreenchange', raise, true);
+    addEventListener('fullscreenchange', fullscreen, true);
     raise();
   }
   // Modal dialogs, popovers and fullscreen elements render in the top layer above any z-index.
   // The cursor is a manual popover, and reopening it puts it above newer top-layer elements.
-  function raise() {
+  function raise(force = true) {
     if (!host?.isConnected || !host.showPopover) return;
     try {
-      if (host.matches(':popover-open')) host.hidePopover();
+      const open = host.matches(':popover-open');
+      if (open && !force) return;
+      if (open) host.hidePopover();
       host.showPopover();
     } catch {
       // Without the top layer, the cursor still sits above ordinary page content.
     }
   }
+  function modal(records) {
+    if (
+      records.some((record) => record.target instanceof Element && record.target.matches(':modal'))
+    )
+      raise();
+  }
+  function fullscreen() {
+    if (document.fullscreenElement) raise();
+  }
   function lift(event) {
-    if (event.target !== host) raise();
+    const target = event.target;
+    if (
+      target === host ||
+      event.newState !== 'open' ||
+      !(target instanceof Element) ||
+      !target.matches(':popover-open')
+    )
+      return;
+    if (yielded.has(target)) return;
+    const now = performance.now();
+    const previous = raisedOver.get(target);
+    // Extensions like Bitwarden re-promote their inline popover whenever another popover opens
+    // and abort with a blocking alert after repeated top-layer fights; yield instead of looping.
+    if (event.oldState === 'open' || (previous !== undefined && now - previous <= 2000)) {
+      yielded.add(target);
+      yieldUntil = now + 5000;
+      return;
+    }
+    if (now < yieldUntil) return;
+    while (liftTimes.length && now - liftTimes[0] > 5000) liftTimes.shift();
+    if (liftTimes.length >= 3) return;
+    raisedOver.set(target, now);
+    liftTimes.push(now);
+    raise();
   }
   function faviconUrl() {
     const href = [...originals.values()].findLast((original) => original.href)?.href;
@@ -355,7 +393,7 @@
     const changed = state.position.x !== x || state.position.y !== y;
     state.position = { x, y };
     visual();
-    raise();
+    raise(false);
     clearTimeout(idleTimer);
     // Start from the visible point, including any idle offset, so travel never jumps.
     const offset = matrix(arrow);
@@ -427,8 +465,10 @@
     clearTimeout(idleTimer);
     layers?.disconnect();
     layers = null;
+    liftTimes.length = 0;
+    yieldUntil = 0;
     removeEventListener('toggle', lift, true);
-    removeEventListener('fullscreenchange', raise, true);
+    removeEventListener('fullscreenchange', fullscreen, true);
     host?.remove();
     host = null;
     cursor = arrow = null;
