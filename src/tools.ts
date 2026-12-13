@@ -44,7 +44,8 @@ export const tools = [
   {
     name: 'browser_tabs',
     op: 'tabs',
-    description: 'List existing browser tabs and their stable IDs without changing focus.',
+    description:
+      'List existing browser tabs and their stable IDs without attaching to pages or changing focus. Reports whether each tab is currently attached.',
     inputSchema: schema({ browser: target.browser }),
   },
   {

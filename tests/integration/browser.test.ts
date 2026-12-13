@@ -841,6 +841,105 @@ test(
           await idle.dispose();
         }
       });
+      await t.test('tabs list unattached pages lazily and attach only on demand', async () => {
+        const preA = await browser.newPage();
+        const preB = await browser.newPage();
+        await preA.goto(url + '/lazy-a');
+        await preB.goto(url + '/lazy-b');
+        const lazy = new BrowserController(
+          { ...defaults, browser: `http://127.0.0.1:${cdpPort}`, actionTimeoutMs: 1500 },
+          async () => undefined,
+        );
+        let preC: Awaited<ReturnType<typeof browser.newPage>> | undefined;
+        try {
+          const initial = (await lazy.execute(first, 'tabs', {})) as {
+            tabId: string;
+            url: string;
+            title: string;
+            attached: boolean;
+          }[];
+          const entryA = initial.find((entry) => entry.url === url + '/lazy-a');
+          const entryB = initial.find((entry) => entry.url === url + '/lazy-b');
+          assert.ok(entryA && entryB, 'Both pre-existing pages appear in browser_tabs');
+          assert.equal(entryA.title, 'Bridge fixture');
+          assert.equal(entryA.attached, false);
+          assert.equal(entryB.attached, false);
+          assert.equal(
+            await preA.evaluate(() => Boolean((globalThis as any).__browserBridge)),
+            false,
+            'Listing tabs does not inject helper into page A',
+          );
+          assert.equal(
+            await preB.evaluate(() => Boolean((globalThis as any).__browserBridge)),
+            false,
+            'Listing tabs does not inject helper into page B',
+          );
+
+          // Acting on page A attaches only page A; page B remains unattached.
+          const snapA = (await lazy.execute(first, 'snapshot', { tabId: entryA.tabId })) as {
+            frames: { text: string }[];
+          };
+          assert.match(snapA.frames[0]!.text, /Browser Bridge verification/);
+          const afterA = (await lazy.execute(first, 'tabs', {})) as {
+            tabId: string;
+            attached: boolean;
+          }[];
+          assert.equal(afterA.find((entry) => entry.tabId === entryA.tabId)?.attached, true);
+          assert.equal(afterA.find((entry) => entry.tabId === entryB.tabId)?.attached, false);
+          assert.equal(
+            await preB.evaluate(() => Boolean((globalThis as any).__browserBridge)),
+            false,
+            'Acting on page A leaves page B completely untouched',
+          );
+
+          // A tab created externally after connect appears immediately as unattached.
+          preC = await browser.newPage();
+          await preC.goto(url + '/lazy-c');
+          const afterC = (await lazy.execute(first, 'tabs', {})) as {
+            tabId: string;
+            url: string;
+            attached: boolean;
+          }[];
+          const entryC = afterC.find((entry) => entry.url === url + '/lazy-c');
+          assert.ok(entryC, 'Externally created tab appears in tabs without reconnecting');
+          assert.equal(entryC.attached, false);
+
+          // Release by a non-owner fails without attaching; close closes without attaching.
+          await assert.rejects(
+            lazy.execute(first, 'release', { tabId: entryC.tabId }),
+            /Only the owning agent/,
+          );
+          const stillUnattached = (await lazy.execute(first, 'tabs', {})) as {
+            tabId: string;
+            attached: boolean;
+          }[];
+          assert.equal(
+            stillUnattached.find((entry) => entry.tabId === entryC.tabId)?.attached,
+            false,
+          );
+          await lazy.execute(first, 'close', { tabId: entryC.tabId });
+          preC = undefined;
+          const afterClose = (await lazy.execute(first, 'tabs', {})) as { tabId: string }[];
+          assert.equal(
+            afterClose.some((entry) => entry.tabId === entryC.tabId),
+            false,
+          );
+
+          // Later on-demand evaluation on page B attaches and works cleanly.
+          assert.equal(
+            await lazy.execute(first, 'evaluate', {
+              tabId: entryB.tabId,
+              expression: 'document.title',
+            }),
+            'Bridge fixture',
+          );
+        } finally {
+          await lazy.dispose();
+          await preC?.close().catch(() => undefined);
+          await preA.close().catch(() => undefined);
+          await preB.close().catch(() => undefined);
+        }
+      });
       await t.test('disconnect restores indicators without closing browser tabs', async () => {
         await controller.releaseSession(first.id);
         assert.equal((controller.status().claims as unknown[]).length, 0);

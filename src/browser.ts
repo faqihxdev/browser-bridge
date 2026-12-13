@@ -13,6 +13,7 @@ import {
 import { Queue, deadline, home, message, type Config } from './config.js';
 import type { Data } from './wire.js';
 import { Desktop } from './desktop.js';
+import { CdpRelay } from './cdp-relay.js';
 import { resolveEndpoint } from './endpoint.js';
 import { extensionOrigin } from './extension-identity.js';
 
@@ -52,10 +53,12 @@ const number = (value: unknown, fallback: number): number =>
 export class BrowserController {
   connectionVersion = 0;
   private browser?: Browser;
+  private relay?: CdpRelay;
   private connecting?: Promise<Browser>;
   private context?: BrowserContext;
   private tabs = new Map<string, Tab>();
   private attaching = new Map<Page, Promise<Tab>>();
+  private attachingTargets = new Map<string, Promise<Tab>>();
   private global = new Queue();
   private favicons = new Map<string, Promise<string | undefined>>();
   private rootSession?: Promise<CDPSession>;
@@ -78,25 +81,39 @@ export class BrowserController {
     if (this.connecting) return this.connecting;
     if (this.browser?.isConnected()) return this.browser;
     this.connecting = (async () => {
-      const browser = await chromium.connectOverCDP(await resolveEndpoint(this.config.browser), {
-        timeout: this.config.connectTimeoutMs ?? 60_000,
-        noDefaults: true,
-      });
-      this.browser = browser;
-      this.connectionVersion++;
-      this.context = browser.contexts()[0];
-      if (!this.context) throw new Error('Browser has no default context.');
-      this.context.setDefaultTimeout(this.config.actionTimeoutMs);
-      this.context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);
-      await this.context.addInitScript({ content: await helper });
-      browser.on('disconnected', () => {
-        this.rootSession = undefined;
-        this.tabs.clear();
-        this.attaching.clear();
-        this.browser = undefined;
-        this.context = undefined;
-      });
-      return browser;
+      const timeout = this.config.connectTimeoutMs ?? 60_000;
+      const relay = await CdpRelay.start(await resolveEndpoint(this.config.browser), timeout);
+      let browser: Browser | undefined;
+      try {
+        browser = await chromium.connectOverCDP(relay.endpoint, {
+          timeout,
+          noDefaults: true,
+        });
+        const context = browser.contexts()[0];
+        if (!context) throw new Error('Browser has no default context.');
+        context.setDefaultTimeout(this.config.actionTimeoutMs);
+        context.setDefaultNavigationTimeout(this.config.navigationTimeoutMs);
+        await context.addInitScript({ content: await helper });
+        this.relay = relay;
+        this.browser = browser;
+        this.connectionVersion++;
+        this.context = context;
+        browser.on('disconnected', () => {
+          relay.close();
+          if (this.relay === relay) this.relay = undefined;
+          this.rootSession = undefined;
+          this.tabs.clear();
+          this.attaching.clear();
+          this.attachingTargets.clear();
+          this.browser = undefined;
+          this.context = undefined;
+        });
+        return browser;
+      } catch (error) {
+        await browser?.close().catch(() => undefined);
+        relay.close();
+        throw error;
+      }
     })();
     try {
       return await this.connecting;
@@ -190,19 +207,90 @@ export class BrowserController {
       this.attaching.delete(page);
     }
   }
-  private async allTabs(): Promise<Tab[]> {
-    await this.connect();
-    return (
-      await Promise.allSettled(this.context!.pages().map((page) => this.attach(page)))
-    ).flatMap((result) => (result.status === 'fulfilled' ? [result.value] : []));
+  private async pageTargets(): Promise<
+    { targetId: string; type: string; title: string; url: string; attached: boolean }[]
+  > {
+    const { targetInfos } = await (
+      await this.root()
+    ).send('Target.getTargets', {
+      filter: [{ type: 'page' }],
+    });
+    return targetInfos.filter((info) => info.type === 'page');
+  }
+  private async attachTarget(targetId: string): Promise<Tab> {
+    const known = this.tabs.get(targetId);
+    if (known && !known.page.isClosed() && this.browser?.isConnected()) return known;
+    const inflight = this.attachingTargets.get(targetId);
+    if (inflight) return inflight;
+    const promise = (async () => {
+      await this.connect();
+      const context = this.context!;
+      const relay = this.relay!;
+      for (const page of context.pages()) {
+        const tab = await this.attach(page).catch(() => undefined);
+        if (tab?.id === targetId && !tab.page.isClosed()) return tab;
+      }
+      let settle!: (tab?: Tab, error?: Error) => void;
+      const waitForPage = new Promise<Tab>((resolve, reject) => {
+        const check = (page: Page) =>
+          void this.attach(page).then(
+            (tab) => tab.id === targetId && settle(tab),
+            () => undefined,
+          );
+        settle = (tab?: Tab, error?: Error) => {
+          clearTimeout(timer);
+          context.off('page', check);
+          if (tab) resolve(tab);
+          else reject(error ?? new Error('Tab did not appear.'));
+        };
+        const timer = setTimeout(() => settle(), this.config.navigationTimeoutMs);
+        context.on('page', check);
+      });
+      try {
+        await relay.attachTarget(targetId, this.config.navigationTimeoutMs);
+      } catch (error) {
+        const textError = message(error);
+        const mapped = /no target/i.test(textError)
+          ? new Error('Tab no longer exists. List tabs again.')
+          : error instanceof Error
+            ? error
+            : new Error(textError);
+        settle(undefined, mapped);
+        return await waitForPage;
+      }
+      for (const page of context.pages()) {
+        const tab = await this.attach(page).catch(() => undefined);
+        if (tab?.id === targetId && !tab.page.isClosed()) {
+          settle(tab);
+          break;
+        }
+      }
+      return await waitForPage;
+    })();
+    this.attachingTargets.set(targetId, promise);
+    try {
+      return await promise;
+    } finally {
+      this.attachingTargets.delete(targetId);
+    }
+  }
+  private readyTab(id: unknown): Tab | undefined {
+    if (typeof id !== 'string' || !id || !this.browser?.isConnected()) return undefined;
+    const known = this.tabs.get(id);
+    return known && !known.page.isClosed() ? known : undefined;
   }
   private async tab(id: unknown): Promise<Tab> {
-    text(id, 'tabId');
-    const known = this.tabs.get(id as string);
-    if (known && !known.page.isClosed() && this.browser?.isConnected()) return known;
-    await this.allTabs();
-    const tab = this.tabs.get(id as string);
-    if (!tab || tab.page.isClosed()) throw new Error('Tab no longer exists. List tabs again.');
+    const targetId = text(id, 'tabId');
+    const known = this.readyTab(targetId);
+    if (known) return known;
+    await this.connect();
+    const refreshed = this.tabs.get(targetId);
+    if (refreshed && !refreshed.page.isClosed()) return refreshed;
+    const targets = await this.pageTargets();
+    if (!targets.some((info) => info.targetId === targetId))
+      throw new Error('Tab no longer exists. List tabs again.');
+    const tab = await this.attachTarget(targetId);
+    if (tab.page.isClosed()) throw new Error('Tab no longer exists. List tabs again.');
     return tab;
   }
   private ensure(session: Session, tab?: Tab, generation?: number): void {
@@ -469,7 +557,11 @@ export class BrowserController {
         try {
           const actionArgs = { ...(args.tabId ? { tabId: args.tabId } : {}), ...action.args };
           const tabId = actionArgs.tabId;
-          if (tabId && action.op !== 'release') {
+          if (
+            tabId &&
+            action.op !== 'release' &&
+            !(action.op === 'close' && !this.tabs.has(tabId))
+          ) {
             const target = await this.tab(tabId);
             if (epochs.has(tabId)) this.ensure(session, target, epochs.get(tabId));
             else epochs.set(tabId, await this.claim(session, target));
@@ -496,30 +588,21 @@ export class BrowserController {
         return this.desktop.call(args);
       });
     if (op === 'tabs') {
-      const tabs = await this.allTabs();
-      // The browser knows every title, including frozen tabs that would stall a page query.
-      // It shows the URL when a page has no title.
-      const targets = await (
-        await this.root()
-      )
-        .send('Target.getTargets')
-        .then(({ targetInfos }) => new Map(targetInfos.map((info) => [info.targetId, info])))
-        .catch(() => new Map<string, { title: string; url: string }>());
-      return Promise.all(
-        tabs.map(async (tab) => {
-          const target = targets.get(tab.id);
-          return {
-            tabId: tab.id,
-            url: tab.page.url(),
-            title: target
-              ? target.title === target.url
-                ? ''
-                : target.title
-              : await deadline(tab.page.title(), 2000, 'Title').catch(() => ''),
-            agent: tab.owner?.label ?? null,
-          };
-        }),
-      );
+      await this.connect();
+      // Target.getTargets reports every page (including frozen and unattached tabs) without attaching.
+      const targets = await this.pageTargets();
+      return targets.map((info) => {
+        const existing = this.tabs.get(info.targetId);
+        const active = existing && !existing.page.isClosed() ? existing : undefined;
+        const url = active ? active.page.url() : info.url;
+        return {
+          tabId: info.targetId,
+          url,
+          title: info.title === info.url ? '' : info.title,
+          agent: active?.owner?.label ?? null,
+          attached: Boolean(active),
+        };
+      });
     }
     if (op === 'open')
       return this.global.run(async () => {
@@ -530,24 +613,7 @@ export class BrowserController {
           url: 'about:blank',
           background: args.focus !== true,
         });
-        // Playwright announces the page once it can drive it; waiting for that beats polling.
-        const context = this.context!;
-        const tab = await new Promise<Tab>((resolve, reject) => {
-          const check = (page: Page) =>
-            void this.attach(page).then(
-              (tab) => tab.id === targetId && finish(tab),
-              () => undefined,
-            );
-          const finish = (tab?: Tab) => {
-            clearTimeout(timer);
-            context.off('page', check);
-            if (tab) resolve(tab);
-            else reject(new Error('New tab did not appear.'));
-          };
-          const timer = setTimeout(finish, this.config.navigationTimeoutMs);
-          context.on('page', check);
-          for (const page of context.pages()) check(page);
-        });
+        const tab = await this.attachTarget(targetId);
         tab.busy++;
         try {
           await this.claim(session, tab);
@@ -575,13 +641,36 @@ export class BrowserController {
           await root.detach().catch(() => undefined);
         }
       });
-    const tab = await this.tab(args.tabId);
     if (op === 'release') {
-      if (tab.owner?.id !== session.id && session.role !== 'extension')
+      const targetId = text(args.tabId, 'tabId');
+      const existing = this.tabs.get(targetId);
+      if (!existing || existing.page.isClosed()) {
+        await this.connect();
+        const targets = await this.pageTargets();
+        if (!targets.some((info) => info.targetId === targetId))
+          throw new Error('Tab no longer exists. List tabs again.');
+        if (session.role !== 'extension')
+          throw new Error('Only the owning agent or the extension can release this tab.');
+        return { released: targetId };
+      }
+      if (existing.owner?.id !== session.id && session.role !== 'extension')
         throw new Error('Only the owning agent or the extension can release this tab.');
-      await this.release(tab);
-      return { released: tab.id };
+      await this.release(existing);
+      return { released: existing.id };
     }
+    if (op === 'close') {
+      const targetId = text(args.tabId, 'tabId');
+      const existing = this.tabs.get(targetId);
+      if ((!existing || existing.page.isClosed()) && !this.attachingTargets.has(targetId)) {
+        await this.connect();
+        const targets = await this.pageTargets();
+        if (!targets.some((info) => info.targetId === targetId))
+          throw new Error('Tab no longer exists. List tabs again.');
+        await (await this.root()).send('Target.closeTarget', { targetId });
+        return { closed: targetId };
+      }
+    }
+    const tab = this.readyTab(args.tabId) ?? (await this.tab(args.tabId));
     // Count work in flight so idle release never interrupts an operation.
     tab.busy++;
     clearTimeout(tab.expiry);
@@ -1000,5 +1089,7 @@ export class BrowserController {
     this.desktop.close();
     // Closing an attached Playwright connection disconnects the client, not Edge.
     await this.browser?.close().catch(() => undefined);
+    this.relay?.close();
+    this.relay = undefined;
   }
 }
