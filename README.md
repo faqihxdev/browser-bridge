@@ -11,7 +11,7 @@ Unlike the [ChatGPT extension](https://learn.chatgpt.com/docs/chrome-extension),
 
 ## Architecture
 
-A shared Node.js manager routes MCP agents to one persistent Playwright controller and lazy CDP relay per browser over a `0600`-credentialed local pipe or Unix socket. Browser-launched Native Messaging hosts connect the MV3 extension once its connection UUID is verified inside the selected browser, while a persistent helper handles Windows UI Automation.
+A shared Node.js manager routes MCP agents to one persistent Playwright controller and lazy CDP relay per browser over an authenticated local pipe or Unix socket. Browser-launched Native Messaging hosts connect the MV3 extension, and the manager verifies its connection UUID inside the selected browser before calling its APIs, while a persistent helper handles Windows UI Automation.
 
 <img alt="Browser Bridge architecture: MCP agents connect via stdio adapters and an authenticated local pipe to a shared Node.js manager, which routes browser-qualified tab IDs to per-browser Playwright controllers with a lazy loopback CDP relay, verified MV3 extensions over Native Messaging, and a Windows UI Automation helper." src="docs/images/architecture.svg" />
 
@@ -19,9 +19,9 @@ A shared Node.js manager routes MCP agents to one persistent Playwright controll
 
 | Area                                        | Implementation                                                                                                                                                                                                                                                                                                            |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Verified local trust**                    | Named pipes and Unix sockets authenticate with a `0600` 256-bit credential checked via `timingSafeEqual`. `browser_api` runs only after the manager verifies the extension's Native Messaging UUID inside the selected browser context and confirms no second profile shares it.                                          |
+| **Verified local trust**                    | Named pipes and Unix sockets authenticate with a 256-bit local credential checked via `timingSafeEqual`. `browser_api` runs only after the manager verifies the extension's Native Messaging UUID inside the selected browser context and confirms no second profile shares it.                                           |
 | **Lazy CDP relay and routing**              | Discovery resolves Chromium browsers by name, alias, or stable ID with independent selections per agent, and `<browserId>/<tabId>` IDs pin calls to their browser. The local CDP relay in `src/cdp-relay.ts` lists tabs without attaching page targets until an action needs them.                                        |
-| **Tab ownership and cancellation**          | One agent owns each tab on a per-tab queue. Idle claims release after 5 minutes via `releaseIdleMs` and reclaim on the next action. Stopping a tab from the popup or CLI cancels queued work and active batches.                                                                                                          |
+| **Tab ownership and cancellation**          | One agent owns each tab on a per-tab queue. Idle claims release after 5 minutes via `releaseIdleMs` and reclaim on the next action. Stopping a tab from the popup cancels its queued work and active batches.                                                                                                             |
 | **Low-latency page execution**              | Unobstructed clicks, hovers, and fills take one page call plus input events, and batched actions cut round trips. Headless Chromium medians reach 1.4 ms per click, 1.2 ms per fill, and 8.5 ms for a 1,000-element snapshot, while background tabs act without pacing and keep foreground focus.                         |
 | **Visible activity and real-browser tests** | Controlled tabs show a top-layer rounded cursor and favicon overlay. Watched tabs animate tip-led curved paths with rest drift when reduced motion is off, and release restores both. Real-browser suites cover input, ownership, cancellation, navigation, indicators, multi-client MCP, and dual extension connections. |
 
@@ -35,7 +35,7 @@ pnpm build
 pnpm setup:local --codex
 ```
 
-Load `dist/extension` unpacked at `chrome://extensions` with Developer mode on, enable debugging at `chrome://inspect/#remote-debugging`, restart your agent, and ask it to control Edge or Brave. The shared manager starts on first connection and exits 10 minutes after the last client closes.
+Load `dist/extension` unpacked at `chrome://extensions` with Developer mode on, enable debugging at `chrome://inspect/#remote-debugging`, restart your agent, and ask it to control Edge or Brave. The shared manager starts on first connection and exits 10 minutes after the last agent or extension connection closes.
 
 <details>
 <summary><strong>Connection modes, configuration, and CLI</strong>: existing profiles, unattended endpoints, MCP clients, and runtime settings</summary>
