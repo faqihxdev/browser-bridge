@@ -156,6 +156,95 @@ test('shortcut watcher restores stripped launch flags without creating missing s
   assert.equal(repairs, 2, 'Shutdown must release the shortcut watcher.');
 });
 
+test('a second write during a failing repair reports the error, retries cleanly, and does not cause an unhandled rejection', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'browser-bridge-concurrent-fail-'));
+  const shortcut = join(root, 'Microsoft Edge.lnk');
+  const cacheFile = join(root, 'tasks');
+  const required = '--remote-debugging-port=19224';
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(async () => {
+    process.off('unhandledRejection', onUnhandled);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. Shortcut watcher: second write arrives while first repair is in-flight and about to reject.
+  let shortcutAttempts = 0;
+  let releaseFirstShortcut!: () => void;
+  const firstShortcutStarted = new Promise<void>((resolve) => {
+    releaseFirstShortcut = resolve;
+  });
+  let finishFirstShortcut!: () => void;
+  const firstShortcutGate = new Promise<void>((resolve) => {
+    finishFirstShortcut = resolve;
+  });
+  const shortcutErrors: Error[] = [];
+  const shortcutWatcher = await maintainShortcut(shortcut, required, {
+    delayMs: 10,
+    report: (error) => shortcutErrors.push(error),
+    repair: async (path, args) => {
+      if (++shortcutAttempts === 1) {
+        releaseFirstShortcut();
+        await firstShortcutGate;
+        throw new Error('Locked shortcut');
+      }
+      await writeFile(path, Buffer.from(`${args} --source-shortcut-location=taskbar`, 'utf16le'));
+    },
+  });
+  t.after(async () => {
+    await shortcutWatcher.close();
+  });
+
+  await writeFile(shortcut, Buffer.from('partial', 'utf16le'));
+  await firstShortcutStarted;
+  await writeFile(shortcut, Buffer.from('--source-shortcut-location=taskbar', 'utf16le'));
+  await delay(40);
+  finishFirstShortcut();
+  await until(() => shortcutAttempts === 2);
+  await delay(50);
+  assert.equal(shortcutErrors[0]?.message, 'Locked shortcut');
+  assert.ok((await readFile(shortcut)).toString('utf16le').includes(required));
+
+  // 2. JumpList watcher: close() during a failing in-flight publish resolves cleanly.
+  let publishAttempts = 0;
+  let markPublishStarted!: () => void;
+  const publishStarted = new Promise<void>((resolve) => {
+    markPublishStarted = resolve;
+  });
+  let finishPublish!: () => void;
+  const publishGate = new Promise<void>((resolve) => {
+    finishPublish = resolve;
+  });
+  const jumpListErrors: Error[] = [];
+  const settings = {
+    appId: 'BrowserBridge.Test',
+    cacheFile,
+    executable: 'C:\\Browser\\msedge.exe',
+    arguments: required,
+  };
+  await writeFile(cacheFile, Buffer.from(taskArguments(settings, 'edge').join('\0'), 'utf16le'));
+  const jumpListWatcher = await maintainJumpList(settings, {
+    browser: 'edge',
+    delayMs: 10,
+    report: (error) => jumpListErrors.push(error),
+    publish: async () => {
+      if (++publishAttempts === 1) {
+        markPublishStarted();
+        await publishGate;
+        throw new Error('Shell busy during shutdown');
+      }
+    },
+  });
+  await writeFile(cacheFile, Buffer.from('rewritten', 'utf16le'));
+  await publishStarted;
+  const closing = jumpListWatcher.close();
+  finishPublish();
+  await assert.doesNotReject(closing);
+  assert.equal(jumpListErrors[0]?.message, 'Shell busy during shutdown');
+  assert.deepEqual(unhandled, []);
+});
+
 test(
   'Windows shortcut repair preserves AppUserModelID and taskbar source flag on real .lnk files',
   { skip: process.platform !== 'win32' },

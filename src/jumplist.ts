@@ -94,6 +94,62 @@ export function repairShortcut(shortcutPath: string, requiredArguments: string):
   );
 }
 
+// Keep `running` non-rejecting so concurrent timer callbacks and `close()` never see an
+// unhandled rejection, and a write that arrives mid-failure still triggers one retry.
+function watchTarget(
+  targetPath: string,
+  options: {
+    correct: () => Promise<boolean>;
+    apply: () => Promise<void>;
+    delayMs?: number;
+    report?: (error: Error) => void;
+  },
+): { close(): Promise<void>; ready: Promise<void> } {
+  const report = options.report ?? ((error) => console.error(error.message));
+  let closed = false;
+  let timer: NodeJS.Timeout | undefined;
+  let running: Promise<void> | undefined;
+  let again = false;
+  const run = () => {
+    if (closed) return Promise.resolve();
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      do {
+        again = false;
+        try {
+          if (!closed && !(await options.correct())) await options.apply();
+        } catch (error) {
+          report(error as Error);
+        }
+      } while (again && !closed);
+    })().finally(() => {
+      running = undefined;
+    });
+    return running;
+  };
+  const schedule = () => {
+    if (closed) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => void run(), options.delayMs ?? 150);
+  };
+  const watcher = watch(dirname(targetPath), (_event, file) => {
+    if (!file || file.toString().toLowerCase() === basename(targetPath).toLowerCase()) schedule();
+  });
+  watcher.on('error', report);
+  return {
+    ready: run(),
+    async close() {
+      closed = true;
+      clearTimeout(timer);
+      watcher.close();
+      await running;
+    },
+  };
+}
+
 // Watch only the configured app's cache. All writes use the Windows shell API.
 // Compare the resulting arguments so our own commit cannot trigger a write loop.
 export async function maintainJumpList(
@@ -106,63 +162,26 @@ export async function maintainJumpList(
   } = {},
 ): Promise<{ close(): Promise<void> }> {
   const publisher = options.publish ?? ((value: Settings) => publish(value, options.browser));
-  const report = options.report ?? ((error) => console.error(error.message));
   const argumentsToFind = taskArguments(settings, options.browser).map((value) =>
     Buffer.from(value, 'utf16le'),
   );
-  let closed = false;
-  let timer: NodeJS.Timeout | undefined;
-  let running: Promise<void> | undefined;
-  let again = false;
-  const correct = async () => {
-    try {
-      const content = await readFile(settings.cacheFile);
-      return argumentsToFind.every((value) => content.includes(value));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-      throw error;
-    }
-  };
-  const run = async () => {
-    if (closed) return;
-    if (running) {
-      again = true;
-      return running;
-    }
-    running = (async () => {
-      do {
-        again = false;
-        if (!closed && !(await correct())) await publisher(settings);
-      } while (again && !closed);
-    })();
-    try {
-      await running;
-    } catch (error) {
-      report(error as Error);
-    } finally {
-      running = undefined;
-    }
-  };
-  const schedule = () => {
-    if (closed) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => void run(), options.delayMs ?? 150);
-  };
   await mkdir(dirname(settings.cacheFile), { recursive: true });
-  const watcher = watch(dirname(settings.cacheFile), (_event, file) => {
-    if (!file || file.toString().toLowerCase() === basename(settings.cacheFile).toLowerCase())
-      schedule();
-  });
-  watcher.on('error', report);
-  await run();
-  return {
-    async close() {
-      closed = true;
-      clearTimeout(timer);
-      watcher.close();
-      await running;
+  const handle = watchTarget(settings.cacheFile, {
+    delayMs: options.delayMs,
+    report: options.report,
+    correct: async () => {
+      try {
+        const content = await readFile(settings.cacheFile);
+        return argumentsToFind.every((value) => content.includes(value));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+        throw error;
+      }
     },
-  };
+    apply: () => publisher(settings),
+  });
+  await handle.ready;
+  return { close: handle.close };
 }
 
 // Watch a Windows .lnk shortcut and restore required launch arguments if an update strips them.
@@ -178,60 +197,24 @@ export async function maintainShortcut(
 ): Promise<{ close(): Promise<void> }> {
   const trimmed = requiredArguments.trim();
   const repairer = options.repair ?? repairShortcut;
-  const report = options.report ?? ((error) => console.error(error.message));
   const utf16 = Buffer.from(trimmed, 'utf16le');
   const ascii = Buffer.from(trimmed, 'latin1');
-  let closed = false;
-  let timer: NodeJS.Timeout | undefined;
-  let running: Promise<void> | undefined;
-  let again = false;
-  const correct = async () => {
-    try {
-      const content = await readFile(shortcutPath);
-      return content.includes(utf16) || content.includes(ascii);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
-      throw error;
-    }
-  };
-  const run = async () => {
-    if (closed) return;
-    if (running) {
-      again = true;
-      return running;
-    }
-    running = (async () => {
-      do {
-        again = false;
-        if (!closed && !(await correct())) await repairer(shortcutPath, trimmed);
-      } while (again && !closed);
-    })();
-    try {
-      await running;
-    } catch (error) {
-      report(error as Error);
-    } finally {
-      running = undefined;
-    }
-  };
-  const schedule = () => {
-    if (closed) return;
-    clearTimeout(timer);
-    timer = setTimeout(() => void run(), options.delayMs ?? 150);
-  };
-  const watcher = watch(dirname(shortcutPath), (_event, file) => {
-    if (!file || file.toString().toLowerCase() === basename(shortcutPath).toLowerCase()) schedule();
-  });
-  watcher.on('error', report);
-  await run();
-  return {
-    async close() {
-      closed = true;
-      clearTimeout(timer);
-      watcher.close();
-      await running;
+  const handle = watchTarget(shortcutPath, {
+    delayMs: options.delayMs,
+    report: options.report,
+    correct: async () => {
+      try {
+        const content = await readFile(shortcutPath);
+        return content.includes(utf16) || content.includes(ascii);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+        throw error;
+      }
     },
-  };
+    apply: () => repairer(shortcutPath, trimmed),
+  });
+  await handle.ready;
+  return { close: handle.close };
 }
 
 export async function maintainJumpLists(
