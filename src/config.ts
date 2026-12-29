@@ -22,6 +22,7 @@ export interface BrowserDefinition {
     cacheFile: string;
     executable: string;
     arguments: string;
+    shortcuts?: string[];
   };
   userDataDir?: string;
   endpoint?: string;
@@ -84,6 +85,16 @@ export async function loadConfig(): Promise<Config> {
           throw new Error(
             `Browser ${browser.id}: windowsJumpList.${key} must be a nonempty string.`,
           );
+      if (
+        browser.windowsJumpList.shortcuts !== undefined &&
+        (!Array.isArray(browser.windowsJumpList.shortcuts) ||
+          browser.windowsJumpList.shortcuts.some(
+            (shortcut) => typeof shortcut !== 'string' || !shortcut.trim(),
+          ))
+      )
+        throw new Error(
+          `Browser ${browser.id}: windowsJumpList.shortcuts must be nonempty strings.`,
+        );
     }
   }
   for (const value of [
