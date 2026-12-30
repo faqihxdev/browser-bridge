@@ -41,11 +41,11 @@ Load `dist/extension` unpacked at `chrome://extensions` with Developer mode on, 
 
 ## Set up with an agent
 
-The bundled [setup skill](skills/browser-bridge-setup/SKILL.md) covers installation, browser connection, MCP registration and verification. Paste this into Claude Code, Codex, Cursor, OpenCode or another local agent:
+The [agent setup guide](docs/agent-setup.md) covers installation, browser connection, MCP registration and verification. Paste this into Claude Code, Codex, Cursor, OpenCode or another local agent:
 
 ```text
 Set up Browser Bridge for me from https://github.com/faqihxdev/browser-bridge.
-Read skills/browser-bridge-setup/SKILL.md in that repository and follow it.
+Read docs/agent-setup.md in that repository and follow it.
 Ask which browser, profile and MCP client I want, run the commands yourself, and walk me through the browser steps one at a time.
 Finish by opening example.com through Browser Bridge to prove it works.
 ```
