@@ -3,11 +3,13 @@
 Control your signed-in Chromium browsers from any local MCP agent, with visible activity and shared tab ownership.
 
 Unlike the [ChatGPT extension](https://learn.chatgpt.com/docs/chrome-extension), Browser Bridge exposes raw page and browser CDP plus extension APIs with no website allowlists or per-site approval gates. Agent policies and browser and OS protections still apply.  
-[Demo](#demo) · [Architecture](#architecture) · [Highlights](#engineering-highlights) · [Quick start](#quick-start) · [Checks](https://github.com/faqihxdev/browser-bridge/actions/workflows/checks.yml)
+[Demo](#demo) · [Architecture](#architecture) · [Highlights](#engineering-highlights) · [Quick start](#quick-start) · [Set up with an agent](#set-up-with-an-agent) · [Checks](https://github.com/faqihxdev/browser-bridge/actions/workflows/checks.yml)
 
 <a id="demo"></a>
 
-<img alt="Browser Bridge mockup: a visible cursor types a JavaScript loop, runs it, then releases the tab." src="docs/images/browser-control.svg" />
+<img alt="Browser Bridge in 19 seconds: asked to fix a double charge, an agent takes over the Orders tab, its white cursor finds order 4821 and refunds one $84.00 charge, then it replies to the customer in the inbox tab. The toolbar popup lists the tabs Claude Code and Codex hold, and Stop takes one back. When the agent finishes, the cursor disappears and the original favicons return." src="docs/images/demo.webp" />
+
+<sub>Staged with sample data in a mock browser, using the extension's real cursor, favicon overlay and popup.</sub>
 
 ## Architecture
 
@@ -36,6 +38,17 @@ pnpm setup:local --codex
 ```
 
 Load `dist/extension` unpacked at `chrome://extensions` with Developer mode on, enable debugging at `chrome://inspect/#remote-debugging`, restart your agent, and ask it to control Edge or Brave. The shared manager starts on first connection and exits 10 minutes after the last agent or extension connection closes.
+
+## Set up with an agent
+
+The bundled [setup skill](skills/browser-bridge-setup/SKILL.md) covers installation, browser connection, MCP registration and verification. Paste this into Claude Code, Codex, Cursor, OpenCode or another local agent:
+
+```text
+Set up Browser Bridge for me from https://github.com/faqihxdev/browser-bridge.
+Read skills/browser-bridge-setup/SKILL.md in that repository and follow it.
+Ask which browser, profile and MCP client I want, run the commands yourself, and walk me through the browser steps one at a time.
+Finish by opening example.com through Browser Bridge to prove it works.
+```
 
 <details>
 <summary><strong>Connection modes, configuration, and CLI</strong>: existing profiles, unattended endpoints, MCP clients, and runtime settings</summary>
