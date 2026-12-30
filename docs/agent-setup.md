@@ -1,11 +1,6 @@
----
-name: browser-bridge-setup
-description: Install Browser Bridge for a user, connect their Chromium browser and MCP client, and verify control. Use when asked to set up, connect or repair Browser Bridge.
----
+# Set up Browser Bridge with an agent
 
-# Set up Browser Bridge
-
-You run the commands. The user does the browser steps, because extension and debugging pages need their click. Give them one step at a time and wait for each.
+Instructions for a coding agent setting up Browser Bridge for its user. You run the commands. The user does the browser steps, because extension and debugging pages need their click. Give them one step at a time and wait for each.
 
 ## Agree on the setup
 
@@ -41,7 +36,7 @@ Ask the user to:
 1. Open `chrome://extensions`, turn on **Developer mode**, choose **Load unpacked** and select `extensionDirectory`. If the extension was already loaded, reload it.
 2. For an existing profile, open `chrome://inspect/#remote-debugging` and turn on remote debugging. Edge, Brave and others redirect both addresses to their own pages.
 
-For a separate agent profile, follow **Unattended** under "Connecting a browser" in the [README](../../README.md). Keep the port fixed and nonzero, and the address on `127.0.0.1`. Do not copy profile files, and let the user sign in themselves.
+For a separate agent profile, follow **Unattended** under "Connecting a browser" in the [README](../README.md). Keep the port fixed and nonzero, and the address on `127.0.0.1`. Do not copy profile files, and let the user sign in themselves.
 
 ## Register the MCP client
 
